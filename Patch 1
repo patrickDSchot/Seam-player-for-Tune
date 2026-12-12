@@ -1,0 +1,969 @@
+#!/bin/bash
+# ============================================================================
+# Seam Player: all-in-one installer
+# Raspberry Pi 5 + I2S DAC HAT (Audiophonics I-Sabre ES9038Q2M by default)
+#   - Tune (Mozaiklabs) OAAT endpoint, bit-perfect up to 384 kHz / 32-bit
+#   - Bluetooth A2DP sink (phone streams to the DAC)
+#   - Kiosk touchscreen UI (Tune / Bluetooth / volume)
+#   - Rotary encoder: turn = DAC volume, short push = mute, long push = home
+#
+# Prerequisite: Raspberry Pi OS Lite 64-bit (Bookworm or Trixie), flashed with
+# Imager (set hostname + enable SSH there), DAC mounted, network connected.
+#
+# Usage (over SSH, from the folder containing this file):
+#   sudo TUNE_URL=http://<tune-server>:8888 ./install-seam-player.sh
+# For a HiFiBerry DAC+ instead of the Audiophonics:
+#   sudo DAC=hifiberry TUNE_URL=http://<tune-server>:8888 ./install-seam-player.sh
+#   sudo reboot
+# TUNE_URL defaults to http://tune.local:8888 if not given.
+# Safe to re-run: existing builds and files are kept.
+# ============================================================================
+set -e
+
+if [ "$EUID" -ne 0 ]; then echo "Run with sudo: sudo ./install-seam-player.sh"; exit 1; fi
+if [ "$(uname -m)" != "aarch64" ]; then echo "This needs Raspberry Pi OS 64-bit."; exit 1; fi
+
+TUNE_URL="${TUNE_URL:-http://tune.local:8888}"
+# DAC selects the sound card HAT:
+#   DAC=audiophonics  (default)  I-Sabre ES9038Q2M, volume control "Digital"
+#   DAC=hifiberry                 HiFiBerry DAC+ series (hifiberry-dacplus)
+#   DAC=allo-boss                 Allo Boss DAC
+#   DAC=allo-piano                Allo Piano DAC 2.0
+#   DAC=iqaudio                   IQaudIO Pi-DAC+
+#   DAC=justboom                  JustBoom DAC HAT
+#   DAC=<anything else>           uses that value as the dtoverlay name
+# All HiFiBerry/Allo/IQaudIO/JustBoom boards above are PCM512x-based and use
+# the "Playback" ALSA control for hardware volume. For other boards you can
+# also override OVERLAY and VOLUME_CONTROL directly.
+DAC="${DAC:-audiophonics}"
+BOOTDIR="/boot/firmware"
+[ -d "$BOOTDIR" ] || BOOTDIR="/boot"
+
+echo "== 1/7 Packages =="
+apt-get update
+apt-get install -y alsa-utils git build-essential pkg-config libasound2 \
+  libasound2-dev curl python3-lgpio bluez-alsa-utils chromium-browser cage network-manager \
+  python3-dbus python3-gi
+# kernel headers: named differently on Raspberry Pi OS Trixie vs Bookworm
+apt-get install -y linux-headers-rpi-2712 || apt-get install -y raspberrypi-kernel-headers
+
+case "$DAC" in
+  audiophonics) OVERLAY="${OVERLAY:-i-sabre-q2m}";                 CONTROL="${CONTROL:-Digital}" ;;
+  hifiberry)    OVERLAY="${OVERLAY:-hifiberry-dacplus}";           CONTROL="${CONTROL:-Playback}" ;;
+  allo-boss)    OVERLAY="${OVERLAY:-allo-boss-dac-pcm512x-audio}"; CONTROL="${CONTROL:-Playback}" ;;
+  allo-piano)   OVERLAY="${OVERLAY:-allo-piano-dac-pcm512x-audio}";CONTROL="${CONTROL:-Playback}" ;;
+  iqaudio)      OVERLAY="${OVERLAY:-iqaudio-dacplus}";             CONTROL="${CONTROL:-Playback}" ;;
+  justboom)     OVERLAY="${OVERLAY:-justboom-dac}";                CONTROL="${CONTROL:-Playback}" ;;
+  *)            OVERLAY="${OVERLAY:-$DAC}";                        CONTROL="${CONTROL:-Digital}" ;;
+esac
+
+echo "== 2/7 DAC overlay ($OVERLAY) =="
+sed -i 's/^dtparam=audio=on/#dtparam=audio=on/' "$BOOTDIR/config.txt"
+grep -q "^dtoverlay=${OVERLAY}" "$BOOTDIR/config.txt" || \
+  echo "dtoverlay=${OVERLAY}" >> "$BOOTDIR/config.txt"
+
+cat > /etc/asound.conf <<'EOF'
+pcm.!default {
+ type plug
+ slave {
+  pcm "hw:0,0"
+ }
+}
+
+ctl.!default {
+ type hw
+ card 0
+}
+EOF
+
+echo "== 3/7 Tune OAAT endpoint (compiles, takes up to 20 minutes) =="
+BUILD_USER="${SUDO_USER:-pi}"
+OAAT_DIR=/opt/oaat
+mkdir -p "$OAAT_DIR"
+# ownership BEFORE the build, so cargo can write Cargo.lock
+chown -R "$BUILD_USER":"$BUILD_USER" "$OAAT_DIR"
+
+build_oaat() {
+  NEW_SWAP=""
+  MEM_MB=$(awk '/MemTotal/ {print int($2/1024)}' /proc/meminfo)
+  if [ "$MEM_MB" -lt 4000 ] && ! swapon --show=NAME --noheadings | grep -q .; then
+    echo "Small RAM detected, adding 2 GB swap for the compile..."
+    fallocate -l 2G /swapfile-oaat && chmod 600 /swapfile-oaat
+    mkswap /swapfile-oaat && swapon /swapfile-oaat && NEW_SWAP=1
+  fi
+  if ! su - "$BUILD_USER" -c 'command -v cargo' >/dev/null 2>&1; then
+    echo "Installing the Rust toolchain (rustup)..."
+    su - "$BUILD_USER" -c 'curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y' \
+      || { echo "rustup failed, falling back to the distro Rust"; apt-get install -y rustc cargo; }
+  fi
+  # the clone above runs as root, so hand the source to the build user here
+  chown -R "$BUILD_USER":"$BUILD_USER" "$OAAT_DIR/src"
+  echo "Compiling Tune Bridge (long step, up to 20 minutes, logged to $OAAT_DIR/build.log)..."
+  if ! su - "$BUILD_USER" -c "cd $OAAT_DIR/src && source ~/.cargo/env && set -o pipefail; cargo build --release --bin tune-bridge -j 2 2>&1 | tee $OAAT_DIR/build.log"; then
+    echo
+    echo "!! The compile failed. Last 30 lines of the log:"
+    tail -n 30 "$OAAT_DIR/build.log" 2>/dev/null || true
+    echo "!! Full log: $OAAT_DIR/build.log"
+    [ -z "$NEW_SWAP" ] || { swapoff /swapfile-oaat; rm -f /swapfile-oaat; }
+    exit 1
+  fi
+  # the running player holds the binary, so stop it before replacing it
+  systemctl stop oaat-endpoint 2>/dev/null || true
+  cp "$OAAT_DIR/src/target/release/tune-bridge" "$OAAT_DIR/tune-bridge"
+  chown "$BUILD_USER":"$BUILD_USER" "$OAAT_DIR/tune-bridge"
+  [ -z "$NEW_SWAP" ] || { swapoff /swapfile-oaat; rm -f /swapfile-oaat; }
+}
+
+if [ ! -x "$OAAT_DIR/tune-bridge" ]; then
+  [ -d "$OAAT_DIR/src" ] || git clone https://github.com/renesenses/oaat.git "$OAAT_DIR/src"
+  build_oaat
+elif [ -d "$OAAT_DIR/src/.git" ]; then
+  # keep the endpoint in step with the Tune server: rebuild when upstream changed
+  git -C "$OAAT_DIR/src" fetch origin main 2>/dev/null || true
+  if [ "$(git -C "$OAAT_DIR/src" rev-parse HEAD)" != "$(git -C "$OAAT_DIR/src" rev-parse origin/main 2>/dev/null)" ]; then
+    echo "OAAT source has updates, rebuilding to match the current Tune server..."
+    git -C "$OAAT_DIR/src" pull --ff-only
+    build_oaat
+  else
+    echo "OAAT endpoint is up to date."
+  fi
+fi
+
+# Endpoint config, written directly (the dist template is outdated)
+cat > "$OAAT_DIR/endpoint.toml" <<TOMLEOF
+[endpoint]
+name = "Seam Player"
+port = 9740
+
+[capabilities]
+pcm_max_rate = 384000
+pcm_max_bits = 32
+channels_max = 2
+dsd = false
+flac = true
+
+[logging]
+level = "info"
+TOMLEOF
+
+# Systemd service, written directly
+cat > /etc/systemd/system/oaat-endpoint.service <<SVCEOF
+[Unit]
+Description=OAAT Audio Endpoint (Seam Player)
+After=network-online.target sound.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=$BUILD_USER
+ExecStart=$OAAT_DIR/tune-bridge endpoint --config $OAAT_DIR/endpoint.toml
+Restart=always
+RestartSec=3
+Environment=RUST_LOG=oaat=info
+
+[Install]
+WantedBy=multi-user.target
+SVCEOF
+systemctl enable oaat-endpoint
+
+echo "== 4/7 Bluetooth A2DP sink =="
+systemctl enable --now bluealsa
+# The name phones see when pairing (defaults to the hostname otherwise)
+if grep -q '^#\{0,1\} *Name = ' /etc/bluetooth/main.conf; then
+  sed -i 's/^#\{0,1\} *Name = .*/Name = Seamplayer/' /etc/bluetooth/main.conf
+else
+  sed -i '/^\[General\]/a Name = Seamplayer' /etc/bluetooth/main.conf
+fi
+systemctl restart bluetooth
+cat > /etc/systemd/system/bluealsa-aplay.service <<'EOF'
+[Unit]
+Description=A2DP audio receiver
+After=bluealsa.service
+
+[Service]
+ExecStart=/usr/bin/bluealsa-aplay
+Restart=always
+
+[Install]
+WantedBy=multi-user.target
+EOF
+# bluealsa-aplay holds the DAC while it runs, which blocks Tune playback.
+# It is not enabled directly: the watcher below starts it only while a phone
+# is connected and stops it as soon as the last one disconnects.
+systemctl disable bluealsa-aplay 2>/dev/null || true
+
+# Auto-accept agent: pairing from a phone needs a Bluetooth agent to say yes
+# to the pairing and the audio service; this one accepts everything silently.
+cat > /opt/seam-player/bt-agent.py <<'AGENTEOF'
+#!/usr/bin/env python3
+import dbus, dbus.service
+from dbus.mainloop.glib import DBusGMainLoop
+from gi.repository import GLib
+
+DBusGMainLoop(set_as_default=True)
+bus = dbus.SystemBus()
+PATH = "/org/bluez/seam"
+
+class Agent(dbus.service.Object):
+    def __init__(self):
+        super().__init__(bus, PATH)
+    @dbus.service.method("org.bluez.Agent1", in_signature="", out_signature="")
+    def Release(self): pass
+    @dbus.service.method("org.bluez.Agent1", in_signature="o", out_signature="s")
+    def RequestPinCode(self, device): return "0000"
+    @dbus.service.method("org.bluez.Agent1", in_signature="o", out_signature="u")
+    def RequestPasskey(self, device): return dbus.UInt32(0)
+    @dbus.service.method("org.bluez.Agent1", in_signature="ouq", out_signature="")
+    def RequestConfirmation(self, device, passkey, entered): return
+    @dbus.service.method("org.bluez.Agent1", in_signature="os", out_signature="")
+    def AuthorizeService(self, device, uuid): return
+    @dbus.service.method("org.bluez.Agent1", in_signature="o", out_signature="")
+    def RequestAuthorization(self, device): return
+    @dbus.service.method("org.bluez.Agent1", in_signature="os", out_signature="")
+    def DisplayPinCode(self, device, pin): pass
+    @dbus.service.method("org.bluez.Agent1", in_signature="ouq", out_signature="")
+    def DisplayPasskey(self, device, passkey, entered): pass
+    @dbus.service.method("org.bluez.Agent1", in_signature="", out_signature="")
+    def Cancel(self): pass
+
+mgr = bus.get_object("org.bluez", "/org/bluez")
+mgr.RegisterAgent(dbus.ObjectPath(PATH), "NoInputNoOutput",
+                  dbus_interface="org.bluez.AgentManager1")
+mgr.RequestDefaultAgent(dbus.ObjectPath(PATH),
+                        dbus_interface="org.bluez.AgentManager1")
+GLib.MainLoop().run()
+AGENTEOF
+cat > /etc/systemd/system/seam-bt-agent.service <<'EOF'
+[Unit]
+Description=Bluetooth auto-accept agent
+After=bluetooth.service
+Requires=bluetooth.service
+
+[Service]
+ExecStart=/usr/bin/python3 /opt/seam-player/bt-agent.py
+Restart=always
+
+[Install]
+WantedBy=multi-user.target
+EOF
+systemctl enable seam-bt-agent
+
+# Watcher: Bluetooth receiver on demand, so the DAC is free for Tune whenever
+# no phone is attached.
+install -d /opt/seam-player
+cat > /opt/seam-player/bt-watch.sh <<'WATCHEOF'
+#!/bin/bash
+bluetoothctl power on
+bluetoothctl discoverable on
+bluetoothctl pairable on
+while true; do
+  # trust paired devices so they can reconnect without authorization prompts
+  for d in $(bluetoothctl devices Paired | awk '{print $2}'); do
+    bluetoothctl info $d | grep -q "Trusted: yes" || bluetoothctl trust $d
+  done
+  if bluetoothctl devices Connected | grep -q .; then
+    systemctl is-active --quiet bluealsa-aplay || systemctl start bluealsa-aplay
+  else
+    systemctl is-active --quiet bluealsa-aplay && systemctl stop bluealsa-aplay
+  fi
+  sleep 5
+done
+WATCHEOF
+chmod 755 /opt/seam-player/bt-watch.sh
+cat > /etc/systemd/system/seam-bt-watch.service <<'EOF'
+[Unit]
+Description=Seam Player Bluetooth receiver watcher
+After=bluealsa.service bluetooth.service
+
+[Service]
+ExecStart=/opt/seam-player/bt-watch.sh
+Restart=always
+
+[Install]
+WantedBy=multi-user.target
+EOF
+systemctl enable seam-bt-watch
+
+echo "== 5/7 Kiosk UI files =="
+install -d /opt/seam-player
+install -m 644 /dev/null /opt/seam-player/index.html
+cat > /opt/seam-player/index.html <<'UIEOF'
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Seam Player</title>
+<style>
+:root{--bg:#101418;--panel:#1a2027;--ink:#e8edf2;--soft:#8b98a5;--accent:#4a90d9;--line:#333e4a}
+*{box-sizing:border-box;margin:0;cursor:none}
+body{font-family:system-ui,sans-serif;background:var(--bg);color:var(--ink);height:100vh;display:flex;flex-direction:column;overflow:hidden}
+header{display:flex;align-items:center;gap:16px;padding:12px 20px;background:var(--panel);flex:0 0 auto}
+header h1{font-size:18px;font-weight:500;flex:1}
+button{font:inherit;color:var(--ink);background:#242c35;border:1px solid var(--line);border-radius:10px;padding:12px 18px;cursor:none}
+button:active{background:#2e3945}
+main{flex:1;display:flex;flex-direction:column;overflow:hidden}
+.view{flex:1;display:none;flex-direction:column;overflow:hidden}
+.view.active{display:flex}
+.tiles{flex:1;display:grid;grid-template-columns:repeat(3,1fr);gap:16px;padding:20px}
+.tile{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;background:var(--panel);border:1px solid var(--line);border-radius:16px;font-size:24px;cursor:none;text-align:center}
+.tile small{font-size:13px;color:var(--soft)}
+.volbar{padding:20px;display:flex;align-items:center;gap:14px;flex:0 0 auto}
+.track{flex:1;height:16px;background:#242c35;border-radius:8px;overflow:hidden}
+.fill{height:100%;background:var(--accent);width:0%}
+.pct{width:70px;text-align:right;font-size:20px}
+iframe{flex:1;border:0;width:100%;background:#fff}
+.panel{padding:20px;display:flex;flex-direction:column;gap:14px;font-size:17px;overflow:auto}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:14px 16px}
+.muted{color:var(--soft)}
+.np{margin:0 20px;padding:14px 16px;background:var(--panel);border:1px solid var(--line);border-radius:14px;display:flex;gap:14px;align-items:center;cursor:none;flex:0 0 auto}
+.np .art{width:64px;height:64px;border-radius:8px;background:#242c35 center/cover;flex:0 0 auto}
+.np .meta{flex:1;min-width:0}
+.np .t{font-size:18px;font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.np .a{font-size:14px;color:var(--soft);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.np .fmt{font-size:12px;color:var(--soft);margin-top:4px}
+.vu{display:flex;gap:6px;align-items:flex-end;height:52px;flex:0 0 auto}
+.vu .bar{width:12px;height:52px;background:#242c35;border-radius:6px;position:relative;overflow:hidden}
+.vu .bar i{position:absolute;bottom:0;left:0;right:0;height:0;background:var(--accent)}
+.row{display:flex;align-items:center;gap:12px;padding:12px 16px;background:var(--panel);border:1px solid var(--line);border-radius:12px;cursor:none}
+.row .name{flex:1}
+.row .sig{color:var(--soft);font-size:14px}
+.row.current{border-color:var(--accent)}
+.sigbar{display:inline-block;width:34px;height:14px;position:relative}
+.sigbar span{position:absolute;bottom:0;width:7px;background:#3a4653;border-radius:2px}
+.sigbar span.on{background:var(--accent)}
+.overlay{position:fixed;inset:0;background:rgba(0,0,0,.6);display:none;align-items:center;justify-content:center;z-index:10}
+.overlay.open{display:flex}
+.modal{background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:20px;width:min(560px,92vw)}
+.modal h2{font-size:18px;font-weight:500;margin-bottom:12px}
+.modal input{width:100%;font:inherit;padding:12px;background:#10151a;border:1px solid var(--line);border-radius:8px;color:var(--ink)}
+.keys{margin-top:12px;display:flex;flex-direction:column;gap:6px}
+.keys .krow{display:flex;gap:6px;justify-content:center}
+.keys button{flex:0 0 auto;min-width:44px;padding:12px 8px;font-size:16px}
+.keys button.wide{min-width:80px}
+.modal .actions{display:flex;gap:10px;margin-top:14px}
+.modal .actions button{flex:1}
+.msg{margin-top:10px;font-size:14px;min-height:18px}
+.msg.err{color:#e07a7a}
+</style>
+</head>
+<body>
+<header>
+  <button id="homeBtn">Home</button>
+  <h1 id="title">Seam Player</h1>
+  <button id="muteBtn">Mute</button>
+</header>
+<main>
+  <section class="view active" id="view-home">
+    <div class="np" id="npCard">
+      <div class="art" id="npArt"></div>
+      <div class="meta">
+        <div class="t" id="npTitle">Nothing playing</div>
+        <div class="a" id="npArtist"></div>
+        <div class="fmt" id="npFmt"></div>
+      </div>
+      <div class="vu">
+        <div class="bar"><i id="vuL"></i></div>
+        <div class="bar"><i id="vuR"></i></div>
+      </div>
+    </div>
+    <div class="tiles">
+      <div class="tile" id="tileTune">Tune<small id="tuneUrl"></small></div>
+      <div class="tile" id="tileBt">Bluetooth<small id="btSummary"></small></div>
+      <div class="tile" id="tileNet">Network<small id="netSummary"></small></div>
+    </div>
+    <div class="volbar">
+      <button id="volDown">&minus;</button>
+      <div class="track"><div class="fill" id="fill"></div></div>
+      <div class="pct" id="pct">0%</div>
+      <button id="volUp">+</button>
+    </div>
+  </section>
+  <section class="view" id="view-tune"><iframe id="tuneFrame"></iframe></section>
+  <section class="view" id="view-bt">
+    <div class="panel">
+      <div class="card" id="btDevices">Checking Bluetooth&hellip;</div>
+      <div class="card muted">To play from your phone: pair with this device, then press play. The music goes to the DAC.</div>
+      <div class="card muted" id="btReceiver"></div>
+      <button id="discBtn">Make discoverable</button>
+    </div>
+  </section>
+  <section class="view" id="view-net">
+    <div class="panel">
+      <div class="card" id="netStatus">Checking network&hellip;</div>
+      <div style="display:flex;gap:10px">
+        <button id="scanBtn">Scan</button>
+        <button id="discNetBtn" class="muted">Disconnect Wi-Fi</button>
+      </div>
+      <div id="netList"></div>
+    </div>
+  </section>
+</main>
+
+<div class="overlay" id="wifiModal">
+  <div class="modal">
+    <h2 id="wifiTitle">Wi-Fi</h2>
+    <input id="wifiPass" type="password" placeholder="Password" readonly>
+    <div class="keys" id="wifiKeys"></div>
+    <div class="msg" id="wifiMsg"></div>
+    <div class="actions">
+      <button id="wifiCancel">Cancel</button>
+      <button id="wifiConnect">Connect</button>
+    </div>
+  </div>
+</div>
+
+<script>
+let mode = "home", tuneUrl = "", tuneLoaded = false, netTimer = null;
+const $ = id => document.getElementById(id);
+
+function setView(m){
+  mode = m;
+  for (const v of ["home","tune","bt","net"]) $("view-"+v).classList.toggle("active", v===m);
+  $("title").textContent = {tune:"Tune",bt:"Bluetooth",net:"Network"}[m] || "Seam Player";
+  if (m==="tune" && !tuneLoaded){ $("tuneFrame").src = tuneUrl; tuneLoaded = true; }
+  if (m==="net"){ loadNet(); netTimer = setInterval(loadNet, 5000); }
+  else if (netTimer){ clearInterval(netTimer); netTimer = null; }
+}
+function post(url){ return fetch(url, {method:"POST"}); }
+
+$("homeBtn").onclick = () => post("/api/mode?to=home");
+$("tileTune").onclick = () => post("/api/mode?to=tune");
+$("tileBt").onclick  = () => post("/api/mode?to=bt");
+$("tileNet").onclick = () => post("/api/mode?to=net");
+$("volUp").onclick   = () => post("/api/volume?step=2");
+$("volDown").onclick = () => post("/api/volume?step=-2");
+$("muteBtn").onclick = () => post("/api/volume?step=0");
+$("discBtn").onclick = () => post("/api/discoverable");
+$("scanBtn").onclick = async () => { await post("/api/wifi/scan"); loadNet(); };
+$("discNetBtn").onclick = () => post("/api/wifi/disconnect");
+$("npCard").onclick = () => post("/api/mode?to=tune");
+
+/* ---- Now playing + VU meters (from the endpoint's status API) ---- */
+let np = null;
+function fmtBadge(np){
+  if (!np.format) return "";
+  const khz = np.rate ? (np.rate/1000).toFixed(np.rate % 1000 ? 1 : 0) : "";
+  return [np.format, np.bits && khz ? np.bits + "/" + khz : ""].filter(Boolean).join(" · ");
+}
+function drawNP(){
+  const on = np && np.available && np.connected;
+  if (!on){
+    $("npTitle").textContent = np && np.available ? "Endpoint idle" : "Player offline";
+    $("npArtist").textContent = ""; $("npFmt").textContent = "";
+    $("npArt").style.backgroundImage = "";
+    return;
+  }
+  $("npTitle").textContent = np.title || (np.playing ? "Playing" : "Paused");
+  $("npArtist").textContent = [np.artist, np.album].filter(Boolean).join(" · ");
+  $("npFmt").textContent = fmtBadge(np);
+  $("npArt").style.backgroundImage = np.artwork ? `url("${np.artwork}")` : "";
+}
+let vuL = 0, vuR = 0;
+setInterval(() => {
+  const on = np && np.playing;
+  const kick = () => on ? 0.3 + Math.random()*0.7 : 0;
+  vuL += (kick() - vuL) * (on ? 0.45 : 0.2);
+  vuR += (kick() - vuR) * (on ? 0.45 : 0.2);
+  $("vuL").style.height = Math.round(vuL*100) + "%";
+  $("vuR").style.height = Math.round(vuR*100) + "%";
+}, 120);
+
+/* ---- Wi-Fi list ---- */
+function sigbar(sig){
+  const n = sig > 75 ? 4 : sig > 50 ? 3 : sig > 25 ? 2 : 1;
+  let h = "";
+  for (let i = 1; i <= 4; i++)
+    h += `<span class="${i<=n?"on":""}" style="left:${(i-1)*9}px;height:${4+i*3}px"></span>`;
+  return `<span class="sigbar">${h}</span>`;
+}
+async function loadNet(){
+  try{
+    const s = await (await fetch("/api/network")).json();
+    const st = s.status;
+    $("netStatus").innerHTML = st.wifi
+      ? `Connected to <b>${st.wifi}</b> &middot; ${st.ip || "no IP"}`
+      : st.wired ? `Wired connection &middot; ${st.ip || "no IP"}`
+      : "Not connected";
+    $("netSummary").textContent = st.wifi || (st.wired ? "wired" : "offline");
+    $("netList").innerHTML = s.networks.map(n =>
+      `<div class="row ${n.current?"current":""}" data-ssid="${n.ssid.replace(/"/g,"&quot;")}" data-sec="${n.security}">
+         <span class="name">${n.ssid}${n.current?" &middot; connected":""}</span>
+         ${sigbar(n.signal)}<span class="sig">${n.security||"open"}</span>
+       </div>`).join("") || '<div class="card muted">No networks found. Press Scan.</div>';
+    for (const row of $("netList").querySelectorAll(".row"))
+      row.onclick = () => chooseNet(row.dataset.ssid, row.dataset.sec);
+  }catch(e){}
+}
+
+/* ---- Wi-Fi connect modal with on-screen keyboard ---- */
+const L1="1234567890", L2="qwertyuiop", L3="asdfghjkl", L4="zxcvbnm",
+      S1="!@#$%^&*()", S2="[]{}\\|;:'\",.<>/?", S3="-_=+~`";
+let keyMode = 0, targetSsid = "";
+function drawKeys(){
+  const sets = [[L1,L2,L3,L4],[L1,L2.toUpperCase(),L3.toUpperCase(),L4.toUpperCase()],[S1,S2,S3]];
+  const rows = sets[keyMode];
+  const labels = ["abc","ABC","!#+"];
+  let h = "";
+  rows.forEach((r,i) => {
+    h += `<div class="krow">${[...r].map(c =>
+      `<button data-k="${c}">${c}</button>`).join("")}
+      ${i===3?`<button data-k="BS" class="wide">&larr;</button>`:""}</div>`;
+  });
+  h += `<div class="krow">
+    <button data-mode="1" class="wide">${labels[(keyMode+1)%3]}</button>
+    <button data-k=" " style="flex:1">space</button>
+    <button data-k="OK" class="wide">OK</button></div>`;
+  $("wifiKeys").innerHTML = h;
+  for (const b of $("wifiKeys").querySelectorAll("button")){
+    b.onclick = () => {
+      if (b.dataset.mode !== undefined){ keyMode = (keyMode+1)%3; drawKeys(); return; }
+      const inp = $("wifiPass");
+      if (b.dataset.k === "BS") inp.value = inp.value.slice(0,-1);
+      else if (b.dataset.k === "OK") doConnect();
+      else inp.value += b.dataset.k;
+    };
+  }
+}
+function chooseNet(ssid, sec){
+  targetSsid = ssid;
+  $("wifiTitle").textContent = ssid;
+  $("wifiPass").value = ""; $("wifiMsg").textContent = ""; $("wifiMsg").className = "msg";
+  if (!sec){ doConnect(); return; }          // open network
+  keyMode = 0; drawKeys();
+  $("wifiModal").classList.add("open");
+}
+async function doConnect(){
+  $("wifiMsg").className = "msg"; $("wifiMsg").textContent = "Connecting\u2026";
+  const r = await post(`/api/wifi/connect?ssid=${encodeURIComponent(targetSsid)}&pass=${encodeURIComponent($("wifiPass").value)}`);
+  const res = await r.json();
+  if (res.ok){ $("wifiModal").classList.remove("open"); loadNet(); }
+  else { $("wifiMsg").className = "msg err"; $("wifiMsg").textContent = res.error; }
+}
+$("wifiCancel").onclick = () => $("wifiModal").classList.remove("open");
+$("wifiConnect").onclick = doConnect;
+
+/* ---- polling ---- */
+async function poll(){
+  try{
+    const s = await (await fetch("/api/state")).json();
+    tuneUrl = s.tune_url; $("tuneUrl").textContent = tuneUrl + (s.tune.online ? "  ·  online" : "  ·  offline");
+    $("fill").style.width = s.volume.value + "%";
+    $("pct").textContent = s.volume.value + "%";
+    $("muteBtn").textContent = s.volume.muted ? "Unmute" : "Mute";
+    const names = s.bt.devices.map(d => d.name);
+    $("btSummary").textContent = names.length ? names.join(", ") : "nothing connected";
+    $("btDevices").textContent = names.length ? "Connected: " + names.join(", ") : "No phone connected";
+    $("btReceiver").textContent = "Receiver service: " + (s.bt.receiver ? "running" : "not running");
+    if (s.mode !== mode) setView(s.mode);
+    np = s.np || null;
+    drawNP();
+  }catch(e){}
+}
+setInterval(poll, 2000);
+poll();
+
+/* self-heal: reload the page if the backend stops answering */
+let fails = 0;
+setInterval(() => {
+  fetch("/api/state").then(r => { if (r.ok) fails = 0; })
+    .catch(() => { if (++fails > 5) location.reload(); });
+}, 5000);
+</script>
+</body>
+</html>
+
+UIEOF
+cat > /opt/seam-player/player.py <<'PYEOF'
+#!/usr/bin/env python3
+"""Seam Player UI backend: DAC volume, Bluetooth, network, screen mode."""
+import json
+import os
+import re
+import subprocess
+import time
+import urllib.request
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
+
+# EDIT THIS: address of the machine running the Tune server
+TUNE_URL = "__TUNE_URL__"
+
+PORT = 8000
+CARD = 0
+CONTROL = "__VOL_CONTROL__"
+BASE = os.path.dirname(os.path.abspath(__file__))
+ENDPOINT_STATUS = "http://localhost:9741/api/status"
+
+MODE = "home"
+
+
+def run(cmd, timeout=5):
+    try:
+        return subprocess.run(cmd, shell=True, capture_output=True, text=True,
+                              timeout=timeout).stdout
+    except Exception:
+        return ""
+
+
+_CACHE = {}
+
+
+def cached(key, ttl, fn):
+    """Cache a probe result so polling never stacks up slow calls."""
+    now = time.monotonic()
+    hit = _CACHE.get(key)
+    if hit and now - hit[0] <= ttl:
+        return hit[1]
+    value = fn()
+    _CACHE[key] = (now, value)
+    return value
+
+
+def volume():
+    out = run(f"amixer -c {CARD} get {CONTROL}")
+    m = re.search(r"\[(\d+)%\]", out)
+    return {"value": int(m.group(1)) if m else 0, "muted": "[on]" not in out}
+
+
+def set_volume(step):
+    if step == 0:
+        run(f"amixer -c {CARD} sset {CONTROL} toggle")
+    else:
+        sign = "+" if step > 0 else "-"
+        run(f"amixer -c {CARD} sset {CONTROL} {abs(step)}%{sign} unmute")
+
+
+def bt_state():
+    devices = []
+    for line in run("bluetoothctl devices Connected").splitlines():
+        parts = line.split(" ", 2)
+        if len(parts) == 3:
+            devices.append({"mac": parts[1], "name": parts[2]})
+    show = run("bluetoothctl show")
+    receiver = run("systemctl is-active bluealsa-aplay").strip() == "active"
+    return {
+        "devices": devices,
+        "discoverable": "Discoverable: yes" in show,
+        "receiver": receiver,
+    }
+
+
+def tune_status():
+    try:
+        req = urllib.request.Request(TUNE_URL, method="GET")
+        with urllib.request.urlopen(req, timeout=3) as r:
+            return {"online": True, "http": r.status}
+    except Exception as e:
+        code = getattr(e, "code", None)
+        return {"online": code is not None, "http": code or 0}
+
+
+def now_playing():
+    """What the Tune Bridge endpoint is playing, from its own status API."""
+    empty = {"available": False, "connected": False, "playing": False,
+             "title": "", "artist": "", "album": "", "artwork": "",
+             "format": "", "rate": 0, "bits": 0}
+    try:
+        with urllib.request.urlopen(ENDPOINT_STATUS, timeout=2) as r:
+            s = json.loads(r.read().decode())
+    except Exception:
+        return empty
+    return {
+        "available": True,
+        "connected": bool(s.get("connected")),
+        "playing": bool(s.get("playing")),
+        "title": s.get("track_title") or "",
+        "artist": s.get("track_artist") or "",
+        "album": s.get("track_album") or "",
+        "artwork": s.get("artwork_url") or "",
+        "format": s.get("stream_format") or "",
+        "rate": s.get("stream_sample_rate") or 0,
+        "bits": s.get("stream_bits") or 0,
+    }
+
+
+def wifi_status():
+    wifi_dev, wired = "", False
+    out = run("nmcli -t -f DEVICE,TYPE,STATE device status")
+    for line in out.splitlines():
+        parts = line.split(":")
+        if len(parts) >= 3:
+            dev, dtype, state = parts[0], parts[1], parts[2]
+            if dtype == "wifi" and state == "connected":
+                wifi_dev = dev
+            if dtype == "ethernet" and state == "connected":
+                wired = True
+    ssid, ip = "", ""
+    if wifi_dev:
+        det = run(f"nmcli -t -f GENERAL.CONNECTION,IP4.ADDRESS device show {wifi_dev}")
+        for line in det.splitlines():
+            if line.startswith("GENERAL.CONNECTION:"):
+                ssid = line.split(":", 1)[1]
+            elif line.startswith("IP4.ADDRESS[1]:"):
+                ip = line.split(":", 1)[1]
+    return {"wifi": ssid, "ip": ip, "wired": wired, "device": wifi_dev}
+
+
+def wifi_networks():
+    nets = {}
+    out = run("nmcli -t -f IN-USE,SSID,SIGNAL,SECURITY device wifi list")
+    for line in out.splitlines():
+        parts = line.split(":")
+        if len(parts) >= 4:
+            inuse = parts[0] == "*"
+            ssid = parts[1].replace("\\:", ":")
+            signal = int(parts[2]) if parts[2].isdigit() else 0
+            security = ":".join(parts[3:])
+            if not ssid:
+                continue
+            if ssid not in nets or signal > nets[ssid]["signal"]:
+                nets[ssid] = {"ssid": ssid, "signal": signal,
+                              "security": security, "current": inuse}
+    return sorted(nets.values(), key=lambda n: -n["signal"])
+
+
+def wifi_connect(ssid, password):
+    cmd = ["nmcli", "device", "wifi", "connect", ssid]
+    if password:
+        cmd += ["password", password]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=40)
+        ok = r.returncode == 0
+        msg = (r.stderr or r.stdout).strip()
+    except subprocess.TimeoutExpired:
+        ok, msg = False, "Timed out"
+    return {"ok": ok, "error": "" if ok else (msg or "Could not connect")}
+
+
+class Handler(SimpleHTTPRequestHandler):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, directory=BASE, **kwargs)
+
+    def log_message(self, *args):
+        pass
+
+    def send_json(self, obj):
+        body = json.dumps(obj).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        path = urlparse(self.path).path
+        if path == "/api/state":
+            self.send_json({"volume": volume(), "bt": bt_state(), "mode": MODE,
+                            "tune_url": TUNE_URL,
+                            "tune": cached("tune", 5, tune_status),
+                            "np": cached("np", 1, now_playing)})
+        elif path == "/api/network":
+            self.send_json({"status": wifi_status(), "networks": wifi_networks()})
+        else:
+            super().do_GET()
+
+    def do_POST(self):
+        global MODE
+        parsed = urlparse(self.path)
+        query = parse_qs(parsed.query)
+        if parsed.path == "/api/volume":
+            set_volume(int(query.get("step", ["0"])[0]))
+            self.send_json(volume())
+        elif parsed.path == "/api/mode":
+            MODE = query.get("to", ["home"])[0]
+            self.send_json({"mode": MODE})
+        elif parsed.path == "/api/discoverable":
+            run("bluetoothctl discoverable on")
+            self.send_json({"ok": True})
+        elif parsed.path == "/api/wifi/scan":
+            run("nmcli device wifi rescan")
+            self.send_json({"ok": True})
+        elif parsed.path == "/api/wifi/connect":
+            self.send_json(wifi_connect(query.get("ssid", [""])[0],
+                                        query.get("pass", [""])[0]))
+        elif parsed.path == "/api/wifi/disconnect":
+            dev = wifi_status().get("device", "")
+            if dev:
+                run(f"nmcli device disconnect {dev}")
+            self.send_json({"ok": True})
+        else:
+            self.send_json({"ok": False})
+
+
+if __name__ == "__main__":
+    ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
+
+PYEOF
+cat > /opt/seam-player/encoder.py <<'PYEOF'
+#!/usr/bin/env python3
+"""Rotary encoder: turn = DAC hardware volume, short push = mute, long push = home.
+
+Wiring: encoder common pins to GND, CLK (A) to GPIO17, DT (B) to GPIO27,
+push (SW) to GPIO22. Internal pull-ups are enabled.
+"""
+import subprocess
+import time
+import urllib.request
+
+import lgpio
+
+A, B, SW = 17, 27, 22
+CHIP = 0
+STEP_PERCENT = 2          # volume change per detent
+LONG_PRESS = 0.7          # seconds
+
+h = lgpio.gpiochip_open(CHIP)
+for g in (A, B, SW):
+    lgpio.gpio_claim_input(h, g, lgpio.SET_PULL_UP)
+
+
+def amixer(args):
+    subprocess.run(["amixer", "-c", "0", "sset", "__VOL_CONTROL__"] + args,
+                   capture_output=True)
+
+
+def volume_step(step):
+    amixer([f"{step}%+", "unmute"] if step > 0 else [f"{step}%-", "unmute"])
+
+
+def go_home():
+    try:
+        urllib.request.urlopen("http://localhost:8000/api/mode?to=home", timeout=2)
+    except Exception:
+        pass
+
+
+# Quadrature: each detent is four transitions; count them and step every four.
+CW = {((0, 0), (0, 1)), ((0, 1), (1, 1)), ((1, 1), (1, 0)), ((1, 0), (0, 0))}
+
+
+def read_pins():
+    return (lgpio.gpio_read(h, A), lgpio.gpio_read(h, B))
+
+
+def poll_encoder():
+    prev = read_pins()
+    count = 0
+    while True:
+        cur = read_pins()
+        if cur != prev:
+            if (prev, cur) in CW:
+                count += 1
+            elif (cur, prev) in CW:
+                count -= 1
+            if abs(count) >= 4:
+                volume_step(STEP_PERCENT * (1 if count > 0 else -1))
+                count = 0
+            prev = cur
+        time.sleep(0.001)
+
+
+def poll_button():
+    prev_sw = 1
+    pressed_at = None
+    while True:
+        sw = lgpio.gpio_read(h, SW)
+        now = time.monotonic()
+        if prev_sw == 1 and sw == 0:
+            pressed_at = now
+        elif prev_sw == 0 and sw == 1 and pressed_at is not None:
+            if now - pressed_at >= LONG_PRESS:
+                go_home()
+            else:
+                amixer(["toggle"])
+            pressed_at = None
+        prev_sw = sw
+        time.sleep(0.01)
+
+
+if __name__ == "__main__":
+    import threading
+    threading.Thread(target=poll_encoder, daemon=True).start()
+    poll_button()
+
+PYEOF
+chmod 755 /opt/seam-player/player.py /opt/seam-player/encoder.py
+sed -i "s|__TUNE_URL__|${TUNE_URL}|" /opt/seam-player/player.py
+sed -i "s|__VOL_CONTROL__|${CONTROL}|" /opt/seam-player/player.py /opt/seam-player/encoder.py
+
+echo "== 6/7 Services =="
+cat > /etc/systemd/system/seam-player.service <<'EOF'
+[Unit]
+Description=Seam Player UI backend
+After=network.target sound.target
+
+[Service]
+ExecStart=/usr/bin/python3 /opt/seam-player/player.py
+Restart=always
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+cat > /etc/systemd/system/seam-encoder.service <<'EOF'
+[Unit]
+Description=Seam Player rotary encoder
+After=seam-player.service
+
+[Service]
+ExecStart=/usr/bin/python3 /opt/seam-player/encoder.py
+Restart=always
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+# Some touchscreens (the ELO among them) expose a second USB interface that
+# reports itself as a mouse. Cage then shows a mouse cursor that never moves.
+# This rule makes libinput ignore that interface; the real touchscreen is
+# untouched. Harmless if the screen does not have such an interface.
+cat > /etc/udev/rules.d/99-seam-touchscreen-nomouse.rules <<'EOF'
+SUBSYSTEM=="input", ATTRS{name}=="*Mouse", ENV{LIBINPUT_IGNORE_DEVICE}="1"
+EOF
+udevadm control --reload
+
+# Chromium's binary name differs between releases (chromium-browser on some,
+# chromium on others); detect it once. Cage needs its own XDG_RUNTIME_DIR and
+# must start with multi-user.target: Pi OS Lite never reaches graphical.target.
+CHROMIUM_BIN="$(command -v chromium || command -v chromium-browser)"
+# Cage must not force a render node: letting Chromium pick its own keeps the
+# display link stable (forcing /dev/dri/renderD128 caused screen black-flaps).
+# The wait loop holds the kiosk back until the UI backend answers, so Chromium
+# never shows an error page at boot.
+cat > /etc/systemd/system/seam-kiosk.service <<EOF
+[Unit]
+Description=Seam Player kiosk screen
+After=seam-player.service
+
+[Service]
+Environment=XDG_RUNTIME_DIR=/run/seam-kiosk
+RuntimeDirectory=seam-kiosk
+ExecStartPre=/bin/sh -c 'i=0; until curl -fs http://localhost:8000 >/dev/null 2>&1; do i=\$((i+1)); [ \$i -ge 60 ] && exit 1; sleep 1; done'
+ExecStart=/usr/bin/cage -d -- ${CHROMIUM_BIN} --kiosk --no-sandbox --ozone-platform=wayland --disable-session-crashed-bubble --noerrdialogs http://localhost:8000
+Restart=always
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+systemctl enable seam-player seam-encoder seam-kiosk
+
+echo "== 7/7 Done =="
+cat <<EOF
+
+Installed. One step left, the DAC overlay needs a reboot:
+
+    sudo reboot
+
+After rebooting:
+  - The screen shows the Seam Player home (Tune / Bluetooth).
+  - The Pi appears as a zone in Tune on your network.
+  - Pair your phone over Bluetooth, then press play.
+  - Encoder: turn = volume, short push = mute, long push = home.
+
+DAC used: $DAC (dtoverlay $OVERLAY, volume control $CONTROL).
+For a different HAT, rerun with e.g. DAC=hifiberry or OVERLAY=<name>.
+
+If the screen stays black or touch is offset, tell Thaura and we'll fix it.
+EOF
