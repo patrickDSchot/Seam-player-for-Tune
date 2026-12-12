@@ -64,7 +64,7 @@ Mount the DAC on the GPIO header and connect the Pi to your network.
 
 Log in over SSH and download the installer (hosting the script as a GitHub gist makes this one line):
 
-curl -L -o install.sh "https://gist.githubusercontent.com/patrickDSchot/bc7c3c261943aae245332bfa86f39f4d/raw/f8839c0939e47f02a055c5eafc7fc2d1796d8193/gistfile1.txt"
+curl -L -o install.sh "https://gist.githubusercontent.com/patrickDSchot/a68810550c7bf0c6dbe379fd85caabf8/raw/4dc379c90bd759eab9d6550f0eb3370b95e904e5/gistfile1.txt"
 
 
 
